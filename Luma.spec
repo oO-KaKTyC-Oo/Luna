@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.hooks import collect_submodules, collect_data_files
 
 hiddenimports = []
 hiddenimports += collect_submodules('winrt')
@@ -9,12 +9,12 @@ a = Analysis(
     ['luma.py'],
     pathex=[],
     binaries=[],
-    datas=[],
+    datas=collect_data_files('rapidocr_onnxruntime'),
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=['numpy', 'PIL'],
+    excludes=[],
     noarchive=False,
     optimize=0,
 )

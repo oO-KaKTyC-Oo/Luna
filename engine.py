@@ -1,6 +1,8 @@
 import asyncio
 import json
+import logging
 import re
+import threading
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -34,6 +36,48 @@ LANG = dict(
 )
 
 
+log = logging.getLogger("luma")
+_ocr_lock = threading.Lock()
+_ocr = None
+
+
+def chinese_lines(data, width, height, scale):
+    global _ocr
+    import numpy as np
+    from rapidocr_onnxruntime import RapidOCR
+
+    with _ocr_lock:
+        if _ocr is None:
+            _ocr = RapidOCR(
+                det_limit_type="max",
+                det_limit_side_len=1600,
+                intra_op_num_threads=3,
+                inter_op_num_threads=1,
+            )
+        image = np.frombuffer(data, dtype=np.uint8).reshape(height, width)
+        rows, _ = _ocr(image, use_cls=False)
+    lines = []
+    for points, text, score in rows or []:
+        if score < 0.65 or not re.search(r"[\u3400-\u9fff\uf900-\ufaff]", text):
+            continue
+        xs, ys = zip(*points)
+        lines.append(
+            (min(xs) / scale, min(ys) / scale, max(xs) / scale, max(ys) / scale, text)
+        )
+    return lines
+
+
+def merge_chinese(lines, chinese):
+    def overlaps(a, b):
+        for i in (0, 1):
+            extent = min(a[i + 2], b[i + 2]) - max(a[i], b[i])
+            if extent <= 0.40 * min(a[i + 2] - a[i], b[i + 2] - b[i]):
+                return False
+        return True
+
+    return [a for a in lines if not any(overlaps(a, b) for b in chinese)] + chinese
+
+
 async def recognize(data, width, height, scale):
     buf = Buffer(len(data))
     buf.length = len(data)
@@ -59,9 +103,7 @@ async def recognize(data, width, height, scale):
             r, d = max(b.x + b.width for b in boxes), max(b.y + b.height for b in boxes)
             lines.append((x / scale, y / scale, r / scale, d / scale, line.text))
         variants[key] = lines
-    if not variants:
-        raise RuntimeError("Установите компонент распознавания текста Windows")
-    lines = variants.get("en") or next(iter(variants.values()))
+    lines = variants.get("en") or next(iter(variants.values()), [])
     if "en" in variants and "ru" in variants:
         lines = list(variants["en"])
         for x, y, r, d, t in variants["ru"]:
@@ -75,7 +117,23 @@ async def recognize(data, width, height, scale):
                 c.isalpha() for c in t
             ):
                 lines = [a for a in lines if a not in hits] + [(x, y, r, d, t)]
-    return paragraphs(lines)
+    try:
+        chinese = chinese_lines(data, width, height, scale)
+    except Exception as exc:
+        log.error("chinese_ocr_error type=%s", type(exc).__name__)
+        if not lines:
+            raise RuntimeError("Ошибка распознавания китайского текста") from exc
+        chinese = []
+    if not variants and not chinese:
+        raise RuntimeError("Установите компонент распознавания текста Windows")
+    merged = merge_chinese(lines, chinese)
+    log.info(
+        "ocr windows_lines=%d chinese_lines=%d result_lines=%d",
+        len(lines),
+        len(chinese),
+        len(merged),
+    )
+    return paragraphs(merged)
 
 
 def paragraphs(lines):

@@ -1,9 +1,10 @@
 import ctypes
 import json
+import logging
 import os
 import sys
 import threading
-import traceback
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from PySide6.QtCore import (
@@ -50,6 +51,13 @@ from keys import Hook, label
 BASE = Path(os.getenv("LOCALAPPDATA")) / "LumaTranslate"
 BASE.mkdir(exist_ok=True)
 PREF = BASE / "settings.json"
+log = logging.getLogger("luma")
+log.setLevel(logging.INFO)
+handler = RotatingFileHandler(
+    BASE / "diagnostics.log", maxBytes=65536, backupCount=1, encoding="utf-8"
+)
+handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+log.addHandler(handler)
 STYLE = """
 QWidget {font: 10.5pt "Segoe UI"; color:#eff4fa;}
 QDialog, QMenu {background:#151c28;}
@@ -154,7 +162,7 @@ class Settings(QDialog):
         self.note = title("Нажмите на клавишу выше, чтобы заменить её.")
         v.addWidget(self.note)
         info = title(
-            "Windows распознаёт текст на компьютере. Для перевода в Google отправляется только текст выделенной области. Нужен интернет."
+            "Текст распознаётся на компьютере, включая китайский. Для перевода в Google отправляется только текст выделенной области. Нужен интернет."
         )
         info.setWordWrap(True)
         v.addWidget(info)
@@ -512,6 +520,7 @@ class Controller(QObject):
     def worker(self, n, pixels, target, stop):
         try:
             result, lang = process(pixels, target, stop, lambda: self.progress.emit(n))
+            log.info("job_finished blocks=%d cancelled=%s", len(result), stop.is_set())
             message = (
                 "Выделите другую область или нажмите Esc"
                 if result
@@ -522,11 +531,10 @@ class Controller(QObject):
             message = "Перевод недоступен. Проверьте интернет и повторите выделение."
             if isinstance(err, RuntimeError):
                 message = str(err)
-            (BASE / "error.log").write_text(
-                type(err).__name__
-                + "\n"
-                + "".join(traceback.format_tb(err.__traceback__)),
-                encoding="utf8",
+            log.error(
+                "job_error type=%s status=%s",
+                type(err).__name__,
+                getattr(err, "code", "-"),
             )
         if not stop.is_set():
             self.done.emit(n, result, lang, message)
@@ -565,8 +573,7 @@ def main():
         c.settings()
 
     server.newConnection.connect(reopen)
-    if "--tray" not in sys.argv:
-        c.settings()
+    c.settings()
     app.exec()
 
 
