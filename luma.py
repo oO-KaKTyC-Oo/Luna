@@ -33,6 +33,7 @@ from PySide6.QtGui import (
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
     QFrame,
@@ -45,8 +46,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+import model_store
 from engine import LANG, process
 from keys import Hook, label
+from textlog import create_history, record
 
 BASE = Path(os.getenv("LOCALAPPDATA")) / "LumaTranslate"
 BASE.mkdir(exist_ok=True)
@@ -58,6 +61,7 @@ handler = RotatingFileHandler(
 )
 handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
 log.addHandler(handler)
+history = create_history(BASE / "translations.log")
 STYLE = """
 QWidget {font: 10.5pt "Segoe UI"; color:#eff4fa;}
 QDialog, QMenu {background:#151c28;}
@@ -109,9 +113,9 @@ def button(text, slot, name=""):
 
 
 def title(text, kind="sub"):
-    l = QLabel(text)
-    l.setObjectName(kind)
-    return l
+    label = QLabel(text)
+    label.setObjectName(kind)
+    return label
 
 
 def horizontal(parent, *widgets):
@@ -135,6 +139,37 @@ def languages(ctrl):
 
 
 class Settings(QDialog):
+    download_status = Signal(str, int)
+
+    def download_model(self, model):
+        button = self.download_buttons[model]
+        button.setEnabled(False)
+        button.setText("Загрузка…")
+
+        def worker():
+            try:
+                model_store.install(
+                    model, lambda n: self.download_status.emit(model, n)
+                )
+            except Exception as exc:
+                log.error("model_download model=%s type=%s", model, type(exc).__name__)
+                self.download_status.emit(model, -1)
+            else:
+                self.download_status.emit(model, 101)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def update_download(self, model, percent):
+        b = self.download_buttons[model]
+        if percent == 101:
+            b.setText("Установлено")
+            self.mode.model().item(1).setEnabled(True)
+        elif percent < 0:
+            b.setText("Повторить")
+            b.setEnabled(True)
+        else:
+            b.setText(f"{percent}%")
+
     def __init__(self, c):
         super().__init__()
         self.c = c
@@ -145,7 +180,7 @@ class Settings(QDialog):
         )
         v = QVBoxLayout(self)
         v.setContentsMargins(26, 24, 26, 24)
-        v.setSpacing(16)
+        v.setSpacing(10)
         pic = QLabel()
         pic.setPixmap(
             logo().scaled(44, 44, Qt.KeepAspectRatio, Qt.SmoothTransformation)
@@ -161,11 +196,37 @@ class Settings(QDialog):
         horizontal(v, QLabel("Клавиша вызова"), None, self.key)
         self.note = title("Нажмите на клавишу выше, чтобы заменить её.")
         v.addWidget(self.note)
+        mode = QComboBox()
+        mode.addItems(["Автоматически", "Только локально"])
+        self.mode = mode
+        ready = any(model_store.installed(m) for m in model_store.MODELS)
+        mode.model().item(1).setEnabled(ready)
+        mode.setCurrentIndex(int(c.local_only))
+        mode.currentIndexChanged.connect(c.set_mode)
+        horizontal(v, QLabel("Перевод"), None, mode)
+        self.download_buttons = {}
+        self.download_status.connect(self.update_download)
+        for model, caption in [
+            ("m2m", "M2M100 · 494 МБ · MIT"),
+            ("nllb", "NLLB · 630 МБ · некоммерческая"),
+        ]:
+            ready = model_store.installed(model)
+            b = button(
+                "Установлено" if ready else "Скачать",
+                lambda checked=False, m=model: self.download_model(m),
+            )
+            b.setEnabled(not ready)
+            self.download_buttons[model] = b
+            horizontal(v, QLabel(caption), None, b)
         info = title(
-            "Текст распознаётся на компьютере, включая китайский. Для перевода в Google отправляется только текст выделенной области. Нужен интернет."
+            "Автоматически — сначала Google, при сбое — установленные модели. Для работы без сети скачайте модель с Hugging Face и выберите «Только локально»."
         )
         info.setWordWrap(True)
         v.addWidget(info)
+        check = QCheckBox("Сохранять оригинал и перевод в журнале")
+        check.setChecked(c.log_text)
+        check.toggled.connect(c.set_history)
+        v.addWidget(check)
         horizontal(
             v,
             button("В трей", self.hide, "flat"),
@@ -233,11 +294,13 @@ class Overlay(QWidget):
         self.msg = QLabel("Выделите текст мышью    ·    Esc — выход")
         self.copy = button("Копировать", self.copyText, "primary")
         self.toggle = button("Оригинал", self.switch, "flat")
-        for w in (self.msg, self.toggle, self.copy):
+        self.retry = button("Повторить", lambda: self.c.run(self), "primary")
+        for w in (self.msg, self.toggle, self.copy, self.retry):
             row.addWidget(w)
         self.status(self.msg.text())
 
-    def status(self, text):
+    def status(self, text, retry=False):
+        self.retry.setVisible(retry)
         self.msg.setText(text)
         for w in (self.toggle, self.copy):
             w.setVisible(bool(self.results))
@@ -398,7 +461,7 @@ class Overlay(QWidget):
 
 class Controller(QObject):
     done = Signal(int, object, str, str)
-    progress = Signal(int)
+    progress = Signal(int, str)
 
     def __init__(self):
         super().__init__()
@@ -409,9 +472,16 @@ class Controller(QObject):
             if self.target not in LANG or not keys:
                 raise ValueError()
         except Exception:
+            pref = {}
             self.target, keys = "ru", (163,)
         self.windows = []
         self.active = None
+        self.local_only = (
+            bool(pref.get("local_only", False))
+            if "pref" in locals() and isinstance(pref, dict)
+            else False
+        )
+        self.log_text = bool(pref.get("log_text", False))
         self.job = 0
         self.stop = threading.Event()
         self.hook = Hook(keys)
@@ -447,8 +517,25 @@ class Controller(QObject):
             return True
         return False
 
+    def set_history(self, enabled):
+        self.log_text = enabled
+        self.save()
+
+    def set_mode(self, index):
+        self.local_only = bool(index)
+        self.save()
+
     def save(self):
-        PREF.write_text(json.dumps(dict(keys=self.hook.keys, target=self.target)))
+        PREF.write_text(
+            json.dumps(
+                dict(
+                    keys=self.hook.keys,
+                    target=self.target,
+                    local_only=self.local_only,
+                    log_text=self.log_text,
+                )
+            )
+        )
         key = label(self.hook.keys)
         self.capture.setText("Выделить область     " + key)
         self.tray.setToolTip("Luma  •  " + key)
@@ -514,15 +601,29 @@ class Controller(QObject):
         o.toggle.setText("Оригинал")
         o.status("Распознаю текст…")
         self.stop = threading.Event()
-        args = (self.job, o.pixels(), self.target, self.stop)
+        args = (self.job, o.pixels(), self.target, self.stop, self.local_only)
         threading.Thread(target=self.worker, args=args, daemon=True).start()
 
-    def worker(self, n, pixels, target, stop):
+    def worker(self, n, pixels, target, stop, local_only):
+        providers = set()
+        records = [] if self.log_text else None
         try:
-            result, lang = process(pixels, target, stop, lambda: self.progress.emit(n))
+            result, lang = process(
+                pixels,
+                target,
+                stop,
+                lambda msg: self.progress.emit(n, msg),
+                local_only,
+                providers,
+                records,
+            )
             log.info("job_finished blocks=%d cancelled=%s", len(result), stop.is_set())
             message = (
-                "Выделите другую область или нажмите Esc"
+                (
+                    "Часть текста оставлена в оригинале"
+                    if "Оригинал" in providers
+                    else " + ".join(sorted(providers)) + "  ·  Esc — выход"
+                )
                 if result
                 else "Текст не найден. Выделите область крупнее."
             )
@@ -537,18 +638,20 @@ class Controller(QObject):
                 getattr(err, "code", "-"),
             )
         if not stop.is_set():
+            if records and self.log_text:
+                record(history, n, target, records)
             self.done.emit(n, result, lang, message)
 
-    def translating(self, n):
+    def translating(self, n, message):
         if self.job == n:
-            self.active.status("Перевожу…")
+            self.active.status(message)
 
     def finish(self, n, result, lang, message):
         if self.job != n:
             return
         self.active.results = result
         self.active.src.setText(LANG.get(lang, lang.upper() or "Авто"))
-        self.active.status(message)
+        self.active.status(message, retry=not result)
 
 
 def main():

@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-from PyInstaller.utils.hooks import collect_submodules, collect_data_files
+from PyInstaller.utils.hooks import collect_submodules, collect_data_files, collect_dynamic_libs
 
 hiddenimports = []
 hiddenimports += collect_submodules('winrt')
@@ -8,8 +8,8 @@ hiddenimports += collect_submodules('winrt')
 a = Analysis(
     ['luma.py'],
     pathex=[],
-    binaries=[],
-    datas=collect_data_files('rapidocr_onnxruntime'),
+    binaries=collect_dynamic_libs('ctranslate2'),
+    datas=collect_data_files('rapidocr_onnxruntime') + [('models.json','.')],
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},

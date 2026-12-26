@@ -1,15 +1,14 @@
 import asyncio
-import json
 import logging
 import re
 import threading
-import urllib.parse
-import urllib.request
-from concurrent.futures import ThreadPoolExecutor
 
 from winrt.windows.graphics.imaging import BitmapPixelFormat, SoftwareBitmap
 from winrt.windows.media.ocr import OcrEngine
 from winrt.windows.storage.streams import Buffer
+
+from linguistic import chinese_candidate, incomplete, language, sentences
+from transport import TranslationError, translate
 
 LANG = dict(
     ru="Русский",
@@ -75,7 +74,14 @@ def merge_chinese(lines, chinese):
                 return False
         return True
 
-    return [a for a in lines if not any(overlaps(a, b) for b in chinese)] + chinese
+    accepted = []
+    for b in chinese:
+        hits = [a for a in lines if overlaps(a, b)]
+        if chinese_candidate(b[4], hits):
+            accepted.append(b)
+        else:
+            log.info("ocr_rejected_ambiguous_chinese")
+    return [a for a in lines if not any(overlaps(a, b) for b in accepted)] + accepted
 
 
 async def recognize(data, width, height, scale):
@@ -145,6 +151,9 @@ def paragraphs(lines):
                 -0.2 * h <= y - b[3] < 1.05 * h
                 and abs(x - b[0]) < 1.6 * h
                 and 0.70 < h / b[5] < 1.45
+                and language(b[4]) == language(t)
+                and not re.search(r"""[.!?。！？…][»”’"')\]]*$""", b[4])
+                and not re.match(r"^[-•●▪]|^\d+[.)]\s", t)
                 and len(b[4]) + len(t) < 1000
             ):
                 b[0], b[2], b[3] = min(x, b[0]), max(r, b[2]), d
@@ -155,44 +164,99 @@ def paragraphs(lines):
     return blocks
 
 
-def translate(text, target):
-    query = urllib.parse.urlencode(
-        dict(client="gtx", sl="auto", tl=target, dt="t", q=text)
-    )
-    req = urllib.request.Request(
-        "https://translate.googleapis.com/translate_a/single?" + query,
-        headers={"User-Agent": "Mozilla/5.0"},
-    )
-    with urllib.request.urlopen(req, timeout=9) as response:
-        obj = json.load(response)
-    return "".join(part[0] or "" for part in obj[0] if part), obj[2]
-
-
-def process(pixels, target, stop, progress):
+def process(
+    pixels, target, stop, progress, local_only=False, providers=None, records=None
+):
     blocks = asyncio.run(recognize(*pixels))
     if not blocks or stop.is_set():
         return [], ""
-    progress()
-    groups = []
-    for block in blocks:
-        if not groups or sum(len(i[4]) + 1 for i in groups[-1]) + len(block[4]) > 1100:
-            groups.append([])
-        groups[-1].append(block)
+    progress("Перевожу…")
+    results = []
+    units = [(i, s) for i, b in enumerate(blocks) for s in sentences(b[4])]
+    outputs = [[] for _ in blocks]
+    sources = [set() for _ in blocks]
 
     def batch(group):
         if stop.is_set():
-            return []
-        answer, lang = translate("\n".join(i[4] for i in group), target)
-        parts = answer.strip().splitlines()
-        if len(parts) != len(group) and len(group) > 1:
-            mid = len(group) // 2
-            return batch(group[:mid]) + batch(group[mid:])
-        return [
-            (b, s.strip(), lang)
-            for b, s in zip(group, parts if len(group) > 1 else [answer])
-        ]
+            return
+        used = set()
+        try:
+            answer, lang = translate(
+                "\n".join(s for _, s in group), target, stop, progress, local_only, used
+            )
+        except TranslationError:
+            import model_store
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        results = [v for chunk in pool.map(batch, groups) for v in chunk]
+            if not any(model_store.installed(m) for m in model_store.MODELS):
+                if records is not None:
+                    records.extend((src, None, "", "error") for _, src in group)
+                raise
+            answer, lang = "\n".join(" " for _ in group), ""
+        if stop.is_set():
+            return
+        parts = answer.splitlines() if len(group) > 1 else [answer]
+        if len(parts) != len(group):
+            log.warning("segment_count expected=%d received=%d", len(group), len(parts))
+            mid = len(group) // 2
+            batch(group[:mid])
+            batch(group[mid:])
+            return
+        for (i, src), out in zip(group, parts, strict=True):
+            if stop.is_set():
+                return
+            out = out.strip()
+            engines = used.copy()
+            detected = language(src) if len(group) > 1 or not lang else lang
+            if incomplete(src, out):
+                log.warning("segment_retry block=%d", i)
+                out = ""
+                import offline
+
+                with offline.LOCK:
+                    for model, label in (("nllb", "NLLB"), ("m2m", "M2M100")):
+                        if stop.is_set():
+                            return
+                        try:
+                            candidate, code = offline.run(model, src, target, stop)
+                            if not incomplete(src, candidate):
+                                out, detected, engines = (
+                                    candidate.strip(),
+                                    code,
+                                    {label},
+                                )
+                                break
+                        except Exception as exc:
+                            log.warning(
+                                "segment_error engine=%s type=%s",
+                                label,
+                                type(exc).__name__,
+                            )
+                if not out:
+                    out, engines = src, {"Оригинал"}
+                    log.warning("segment_original block=%d", i)
+            if providers is not None:
+                providers.update(engines)
+            outputs[i].append(out)
+            sources[i].add(detected)
+            if records is not None:
+                records.append((src, out, detected, "+".join(sorted(engines))))
+
+    groups = []
+    for item in units:
+        if not groups or sum(len(s) + 1 for _, s in groups[-1]) + len(item[1]) > 1100:
+            groups.append([])
+        groups[-1].append(item)
+    for group in groups:
+        batch(group)
+        if stop.is_set():
+            return [], ""
+    if sum(map(len, outputs)) != len(units):
+        raise TranslationError("Не все предложения обработаны. Повторите перевод.")
+    log.info("segments input=%d output=%d", len(units), sum(map(len, outputs)))
+    for b, parts, langs in zip(blocks, outputs, sources, strict=True):
+        if parts:
+            results.append(
+                (b, " ".join(parts), next(iter(langs)) if len(langs) == 1 else "")
+            )
     languages = {v[2] for v in results}
     return results, next(iter(languages)) if len(languages) == 1 else ""
